@@ -95,12 +95,12 @@ class ScorerCLI(unittest.TestCase):
         self.assertEqual(len(result["ranking"]), 12)
         self.assertEqual(result["winner"], "V01")
 
-    def test_regular_initial_accepts_only_three_to_six(self):
-        for count in range(3, 7):
+    def test_regular_initial_accepts_three_to_nine(self):
+        for count in range(3, 10):
             with self.subTest(count=count):
                 result = self.evaluate(suite("initial", count))
                 self.assertEqual(len(result["ranking"]), count)
-        for count in (0, 1, 2, 7, 8, 9, 10, 12, 20, 21):
+        for count in (0, 1, 2, 10, 12, 20, 21):
             with self.subTest(count=count):
                 self.rejected(json.dumps(suite("initial", count)))
 
@@ -340,10 +340,12 @@ class ScorerCLI(unittest.TestCase):
                 spec = suite()
                 spec["mode"] = mode
                 if mode == "precheck":
-                    spec["variants"][0]["prompt"] = "pass"
                     del spec["variants"][0]["outputs"]
+                    spec["variants"][0]["judgments"] = {}
                     for check in spec["checks"]:
-                        check["case"] = "$prompt"
+                        check.update(case="$prompt", rule="rubric", criterion="Prompt states the requirement.")
+                        del check["expected"]
+                        spec["variants"][0]["judgments"][check["id"]] = {"score": 1, "evidence": "Quoted line."}
                 result = self.evaluate(spec)
                 self.assertEqual(result["mode"], mode)
                 self.assertEqual(result["winner"], "V01")
@@ -380,6 +382,74 @@ class ScorerCLI(unittest.TestCase):
         result = self.evaluate(spec)
         self.assertEqual(result["ranking"][0]["missing"], ["rationale"])
         self.no_recommendation(result, "complete_evidence")
+
+    def test_losing_candidate_missing_evidence_does_not_block(self):
+        spec = suite("initial", 3)
+        spec["variants"][2]["outputs"] = {"accuracy": "wrong", "control": "wrong", "completeness": "wrong"}
+        result = self.evaluate(spec)
+        self.assertEqual(result["winner"], "V01")
+        self.assertEqual(result["optimization"]["action"], "validate_finalist")
+        self.assertEqual(result["optimization"]["unscored_candidates"], ["V03"])
+        self.assertEqual(result["ranking"][-1]["status"], "incomplete")
+
+    def test_candidate_that_could_still_win_blocks(self):
+        spec = suite("initial", 3)
+        spec["variants"][0]["outputs"]["robustness"] = "wrong"
+        spec["variants"][1]["outputs"]["robustness"] = "wrong"
+        del spec["variants"][2]["outputs"]["robustness"]
+        result = self.evaluate(spec)
+        self.no_recommendation(result, "complete_evidence")
+        self.assertEqual(result["optimization"]["focus_candidate"], "V03")
+        self.assertEqual(result["optimization"]["missing_checks"], ["robustness"])
+
+    def test_incomplete_incumbent_blocks_comparison(self):
+        spec = suite("comparison", 2)
+        spec["variants"][1]["outputs"]["robustness"] = "wrong"
+        del spec["variants"][0]["outputs"]["accuracy"]
+        self.no_recommendation(self.evaluate(spec), "complete_evidence")
+
+    def test_precheck_rejects_deterministic_rules(self):
+        spec = suite()
+        spec["mode"] = "precheck"
+        spec["variants"][0]["prompt"] = "pass"
+        for check in spec["checks"]:
+            check["case"] = "$prompt"
+        self.rejected(json.dumps(spec))
+
+    def test_zero_weight_marks_dimension_not_applicable(self):
+        spec = suite()
+        spec["weights"] = dict(zip(DIMENSIONS, (40, 30, 30, 0)))
+        spec["checks"] = [c for c in spec["checks"] if c["dimension"] != "robustness"]
+        result = self.evaluate(spec)
+        row = result["ranking"][0]
+        self.assertIsNone(row["scores"]["robustness"])
+        self.assertEqual(row["total"], 100)
+        self.assertEqual(result["optimization"]["action"], "accept")
+        spec["variants"][0]["outputs"]["control"] = "wrong"
+        self.no_recommendation(self.evaluate(spec), "review_failure")
+
+    def test_zero_weight_rules(self):
+        with_checks = suite()
+        with_checks["weights"] = dict(zip(DIMENSIONS, (40, 30, 30, 0)))
+        self.rejected(json.dumps(with_checks))
+        weighted_without_checks = suite()
+        weighted_without_checks["checks"].pop()
+        self.rejected(json.dumps(weighted_without_checks))
+        single = suite()
+        single["weights"] = dict(zip(DIMENSIONS, (100, 0, 0, 0)))
+        single["checks"] = single["checks"][:1]
+        self.rejected(json.dumps(single))
+
+    def test_coarse_rubric_dimension_is_flagged(self):
+        spec = suite()
+        spec["checks"][0] = {"id": "a1", "dimension": "accuracy", "case": "accuracy",
+                             "rule": "rubric", "criterion": "Matches the source."}
+        spec["variants"][0]["judgments"] = {"a1": {"score": 0.5, "evidence": "One of two figures matches."}}
+        result = self.evaluate(spec)
+        self.assertEqual([w["dimension"] for w in result["warnings"]], ["accuracy"])
+        self.assertEqual(result["ranking"][0]["scores"]["accuracy"], 50)
+        expand_dimension(spec, "accuracy", 3)
+        self.assertEqual(self.evaluate(spec)["warnings"], [])
 
     def test_duplicate_keys_and_invalid_json_constant_rejected(self):
         self.rejected('{"phase":"initial","phase":"validation"}')

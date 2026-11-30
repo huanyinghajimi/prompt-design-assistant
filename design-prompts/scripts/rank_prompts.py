@@ -11,6 +11,8 @@ DIMENSIONS = ("accuracy", "control", "completeness", "robustness")
 DEFAULT_WEIGHTS = dict(zip(DIMENSIONS, (30, 25, 25, 20)))
 MIN_TOTAL_SCORE = 90
 MIN_DIMENSION_SCORE = 80
+# With fewer checks than this, one half-point rubric score already drops the dimension below 80.
+MIN_CHECKS_FOR_HALF_POINT = 3
 
 
 def require(condition, message):
@@ -56,7 +58,7 @@ def json_equal(a, b):
     return a == b
 
 
-def build_checks(spec):
+def build_checks(spec, weights):
     checks = spec["checks"]
     require(isinstance(checks, list) and checks, "Supply the fixed checks for this suite")
     seen = set()
@@ -74,6 +76,9 @@ def build_checks(spec):
                 f"Use $prompt only for precheck and case IDs for runs: {key}")
         rule = check["rule"]
         require(rule in {"json_equal", "json_schema", "exact", "number_close", "rubric"}, f"Unknown rule: {rule}")
+        # Deterministic rules compare model output. Applied to prompt text they measure nothing useful.
+        require(spec["mode"] != "precheck" or rule == "rubric",
+                f"precheck only supports rubric checks, since there is no model output to compare: {key}")
         if rule in {"json_equal", "exact", "number_close"}:
             require("expected" in check, f"Missing expected value: {key}")
         if rule == "exact":
@@ -104,8 +109,27 @@ def build_checks(spec):
             # Evaluate supplied schemas locally. The CLI does not fetch external files or URLs.
             check["_validator"] = validator(schema, registry=Registry())
         prepared.append(check)
-    require({c["dimension"] for c in checks} == set(DIMENSIONS), "All four dimensions must have checks")
+    covered = {c["dimension"] for c in checks}
+    for dimension in DIMENSIONS:
+        if weights[dimension] > 0:
+            require(dimension in covered, f"Dimension {dimension} has a weight but no checks; "
+                                          "add checks or set its weight to 0 when it does not apply")
+        else:
+            require(dimension not in covered, f"Dimension {dimension} has weight 0 (not applicable) but has checks")
     return prepared
+
+
+def coarse_dimensions(checks):
+    """Dimensions where a single half-point rubric score already misses the 80 floor."""
+    counts, partial = {}, set()
+    for check in checks:
+        counts[check["dimension"]] = counts.get(check["dimension"], 0) + 1
+        if check["rule"] == "rubric":
+            partial.add(check["dimension"])
+    return [{"dimension": d, "checks": n,
+             "note": f"Only {n} check(s): one 0.5 score gives {100 - 50 / n:g}, below the {MIN_DIMENSION_SCORE} floor. "
+                     f"Use at least {MIN_CHECKS_FOR_HALF_POINT} checks if partial credit should still pass."}
+            for d, n in counts.items() if d in partial and n < MIN_CHECKS_FOR_HALF_POINT]
 
 
 def evaluate(check, candidate, mode):
@@ -151,7 +175,41 @@ def selected_id(spec, config, name):
     return label
 
 
-def route_round(config, rows, phase, mode, incumbent_id):
+def row_order(row):
+    values = (row["total"], row["scores"]["accuracy"], row["scores"]["robustness"])
+    descending = tuple(-value if value is not None else math.inf for value in values)
+    return ({"eligible": 0, "disqualified": 1, "incomplete": 2}[row["status"]], *descending,
+            row["_length"], row["id"])
+
+
+def applicable(scores):
+    """Scores of dimensions that apply to this suite (weight 0 dimensions are None)."""
+    return [value for value in scores.values() if value is not None]
+
+
+def select(eligible, incumbent, target, floor, protected):
+    """Return (passing, winner) among eligible rows, sorted best first."""
+    if incumbent and incumbent["status"] == "eligible":
+        challengers = [row for row in eligible if row is not incumbent and row["total"] > incumbent["total"]
+                       and all(incumbent["scores"][d] is None or row["scores"][d] >= incumbent["scores"][d]
+                               for d in protected)]
+        eligible = sorted(challengers + [incumbent], key=row_order)
+    # A high aggregate can hide an unacceptable dimension. Prefer the best candidate
+    # meeting all thresholds, within the candidates allowed to replace the incumbent.
+    passing = next((row for row in eligible
+                    if row["total"] >= target and min(applicable(row["scores"])) >= floor), None)
+    return passing, passing or next(iter(eligible), None)
+
+
+def optimistic(row, weights):
+    """The best this incomplete candidate could score if every missing check came back perfect."""
+    scores = {d: None if not values else 100 * sum(1 if v is None else v for v in values) / len(values)
+              for d, values in row["_values"].items()}
+    total = sum(scores[d] * weights[d] / 100 for d in DIMENSIONS if scores[d] is not None)
+    return {**row, "status": "eligible", "scores": scores, "total": total}
+
+
+def route_round(config, rows, phase, mode, incumbent_id, weights):
     """Choose the next action using unrounded scores. Validation receives only its finalist."""
     step, limit = config.get("round", 1), config.get("max_rounds", 3)
     target = config.get("target_score", MIN_TOTAL_SCORE)
@@ -164,21 +222,28 @@ def route_round(config, rows, phase, mode, incumbent_id):
     require(isinstance(protected, list) and all(d in DIMENSIONS for d in protected), "Invalid protected dimensions")
     eligible = [row for row in rows if row["status"] == "eligible"]
     incumbent = next((row for row in rows if row["id"] == incumbent_id), None)
-    if incumbent and incumbent["status"] == "eligible":
-        challengers = [row for row in eligible if row["total"] > incumbent["total"]
-                       and all(row["scores"][d] >= incumbent["scores"][d] for d in protected)]
-        eligible = challengers + [incumbent]
+    passing, winner = select(eligible, incumbent, target, floor, protected)
 
-    # A high aggregate can hide an unacceptable dimension. Prefer the best candidate
-    # meeting all thresholds, within the candidates allowed to replace the incumbent.
-    passing = next((row for row in eligible
-                    if row["total"] >= target and min(row["scores"].values()) >= floor), None)
-    winner = passing or next(iter(eligible), None)
-    incomplete = next((row for row in rows if row["status"] == "incomplete"), None)
+    # Missing evidence blocks the round only when it could change the decision: the incumbent
+    # itself is incomplete, or the candidate would take the lead if its missing checks all passed.
+    blocking, skipped = None, []
+    for row in rows:
+        if row["status"] != "incomplete":
+            continue
+        if row is incumbent:
+            blocking = blocking or row
+            continue
+        best = optimistic(row, weights)
+        _, best_winner = select(sorted(eligible + [best], key=row_order), incumbent, target, floor, protected)
+        if best_winner is best:
+            blocking = blocking or row
+        else:
+            skipped.append(row["id"])
+
     subject = winner or rows[0]
-    if incomplete:
-        subject = incomplete
-        action, code, reason = "complete_evidence", "missing_evidence", "A potentially eligible candidate lacks evidence"
+    if blocking:
+        subject = blocking
+        action, code, reason = "complete_evidence", "missing_evidence", "A candidate that could still win lacks evidence"
     elif phase == "validation":
         if passing is None:
             action, code, reason = "review_failure", "validation_failed", "The finalist missed its independent acceptance criteria"
@@ -199,7 +264,7 @@ def route_round(config, rows, phase, mode, incumbent_id):
         winner = None
     return winner, {"action": action, "reason_code": code, "reason": reason, "round": step, "max_rounds": limit,
                     "target_score": target, "dimension_floor": floor, "focus_candidate": subject["id"],
-                    "missing_checks": subject["missing"],
+                    "missing_checks": subject["missing"], "unscored_candidates": skipped,
                     "failed_checks": [x["check"] for x in subject["observations"]
                                       if x["score"] is not None and x["score"] < 1]}
 
@@ -213,18 +278,21 @@ def rank(spec):
         require(isinstance(spec.get(field), str) and spec[field].strip(), f"Missing {field}")
     weights = spec.get("weights", DEFAULT_WEIGHTS)
     require(isinstance(weights, dict) and set(weights) == set(DIMENSIONS)
-            and all(finite_number(w) and 0 < w <= 100 for w in weights.values())
-            and abs(sum(weights.values()) - 100) < 1e-8, "Four positive weights must sum to 100")
+            and all(finite_number(w) and 0 <= w <= 100 for w in weights.values())
+            and sum(w > 0 for w in weights.values()) >= 2
+            and abs(sum(weights.values()) - 100) < 1e-8,
+            "Four weights must sum to 100; use 0 only for dimensions that do not apply, keeping at least two")
     config = spec.get("optimization", {})
     require(isinstance(config, dict), "optimization must be an object")
     finalist = selected_id(spec, config, "finalist_id") if phase == "validation" else None
     incumbent = selected_id(spec, config, "incumbent_id") if phase == "comparison" else None
-    checks = build_checks(spec)
+    checks = build_checks(spec, weights)
     candidates = spec["variants"]
     full_comparison = spec.get("full_comparison", False)
     require(type(full_comparison) is bool, "full_comparison must be true or false")
     if phase == "initial":
-        minimum, maximum = (10, 20) if full_comparison else (3, 6)
+        # Regular rounds recommend 3-6 candidates but accept up to 9, so a request for 7-9 versions still works.
+        minimum, maximum = (10, 20) if full_comparison else (3, 9)
     else:
         minimum, maximum = (2, 20) if phase == "comparison" else (1, 20)
     require(isinstance(candidates, list) and minimum <= len(candidates) <= maximum,
@@ -252,35 +320,30 @@ def rank(spec):
                 missing.append(check["id"])
             elif check.get("hard") and score < 1:
                 failed_gates.append(check["id"])
-        scores = {d: None if None in values else 100 * sum(values) / len(values) for d, values in groups.items()}
-        total = None if missing else sum(scores[d] * weights[d] / 100 for d in DIMENSIONS)
+        scores = {d: None if not values or None in values else 100 * sum(values) / len(values)
+                  for d, values in groups.items()}
+        total = None if missing else sum(scores[d] * weights[d] / 100 for d in DIMENSIONS if scores[d] is not None)
         status = "disqualified" if failed_gates else "incomplete" if missing else "eligible"
         rows.append({"id": label, "status": status, "scores": scores, "total": total,
                      "missing": missing, "failed_gates": failed_gates, "observations": observations,
-                     "_length": len(prompt)})
-
-    def order(row):
-        values = (row["total"], row["scores"]["accuracy"], row["scores"]["robustness"])
-        descending = tuple(-value if value is not None else math.inf for value in values)
-        return ({"eligible": 0, "disqualified": 1, "incomplete": 2}[row["status"]], *descending,
-                row["_length"], row["id"])
+                     "_length": len(prompt), "_values": groups})
 
     if finalist is not None:
         require(finalist in ids, "finalist_id must identify a supplied variant")
     if incumbent is not None:
         require(incumbent in ids, "incumbent_id must identify a supplied variant")
-    rows.sort(key=order)
-    chosen, decision = route_round(config, rows, phase, mode, incumbent)
+    rows.sort(key=row_order)
+    chosen, decision = route_round(config, rows, phase, mode, incumbent, weights)
     winner = chosen["id"] if chosen else None
     recommended = next((v["prompt"] for v in candidates if v["id"] == winner), None)
     provisional = decision["action"] != "accept"
     for row in rows:
-        del row["_length"]
+        del row["_length"], row["_values"]
         row["scores"] = {d: round(value, 1) if value is not None else None for d, value in row["scores"].items()}
         row["total"] = round(row["total"], 1) if row["total"] is not None else None
     return {"mode": mode, "phase": phase, "target": spec["target"], "suite": spec["suite"],
             "weights": weights, "winner": winner, "recommended_prompt": recommended, "provisional": provisional,
-            "optimization": decision, "ranking": rows}
+            "optimization": decision, "warnings": coarse_dimensions(checks), "ranking": rows}
 
 
 def main():
