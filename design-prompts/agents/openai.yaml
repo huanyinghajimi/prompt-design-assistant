@@ -1,0 +1,8 @@
+interface:
+  display_name: "提示词设计助手"
+  short_description: "编写和修订可复制的提示词，按任务复杂度选择示例、核验或独立评测"
+  default_prompt: "请用 $design-prompts 把我的需求写成可直接复制的提示词。"
+  icon_small: "./assets/icon.svg"
+  icon_large: "./assets/icon.svg"
+policy:
+  allow_implicit_invocation: true
